@@ -1,9 +1,14 @@
 """Read-only public market-data clients. No wallets, no keys, no signing, no orders."""
-import time, json, urllib.request, urllib.error
+import time, json, re, urllib.request, urllib.error
+
+
+def clean(x, n=24):
+    """Token names are attacker-controlled: keep a safe charset only."""
+    return re.sub(r"[^A-Za-z0-9 ._\-$]", "", str(x or ""))[:n].strip() or "?"
 
 UA = {"User-Agent": "meme-desk-sim/1.0 (paper simulation, read-only)", "Accept": "application/json"}
 _last = {}
-MIN_GAP = {"api.dexscreener.com": 0.35, "api.geckoterminal.com": 2.2, "api.rugcheck.xyz": 4.5, "api.gopluslabs.io": 2.0}
+MIN_GAP = {"api.dexscreener.com": 0.35, "api.geckoterminal.com": 2.1, "api.rugcheck.xyz": 4.5, "api.gopluslabs.io": 2.0}
 STATS = {}  # host -> {"ok": n, "fail": n, "last_error": str}
 
 
@@ -125,8 +130,8 @@ def norm_pair(p):
     ch = p.get("priceChange") or {}
     g = lambda d, k: (d.get(k) or {}) if isinstance(d.get(k), dict) else {}
     return {
-        "pair": p.get("pairAddress"), "dex": dex, "symbol": (p.get("baseToken") or {}).get("symbol", "?"),
-        "name": (p.get("baseToken") or {}).get("name", ""), "quote": quote,
+        "pair": p.get("pairAddress"), "dex": dex, "symbol": clean((p.get("baseToken") or {}).get("symbol", "?"), 16),
+        "name": clean((p.get("baseToken") or {}).get("name", ""), 32), "quote": quote,
         "price": price, "liq_usd": liq_est, "reserve_usd": reserve, "liq_basis": liq_basis,
         "mcap": float(p.get("marketCap") or p.get("fdv") or 0),
         "created_ms": p.get("pairCreatedAt"),
@@ -136,7 +141,8 @@ def norm_pair(p):
         "vol_m5": float(vol.get("m5") or 0), "vol_h1": float(vol.get("h1") or 0),
         "vol_h6": float(vol.get("h6") or 0), "vol_h24": float(vol.get("h24") or 0),
         "chg_m5": ch.get("m5"), "chg_h1": ch.get("h1"), "chg_h6": ch.get("h6"), "chg_h24": ch.get("h24"),
-        "url": p.get("url"),
+        "url": "https://dexscreener.com/solana/" + re.sub(r"[^A-Za-z0-9]", "", str(p.get("pairAddress") or "")),
+        "sol_usd": (price / pn) if (quote == "SOL" and pn > 0) else None,
     }
 
 
@@ -150,3 +156,19 @@ def goplus(token):
     if not d or d.get("code") != 1:
         return None
     return (d.get("result") or {}).get(token)
+
+
+def gt_ohlcv(pool, timeframe="minute", aggregate=1, limit=10, before=None):
+    """[(ts, o, h, l, c, vol)] oldest first, in USD of the base token. None on failure."""
+    url = (f"https://api.geckoterminal.com/api/v2/networks/solana/pools/{pool}/ohlcv/{timeframe}"
+           f"?aggregate={aggregate}&limit={limit}&currency=usd&token=base")
+    if before:
+        url += f"&before_timestamp={int(before)}"
+    d = get(url, tries=2)
+    if not d:
+        return None
+    try:
+        rows = d["data"]["attributes"]["ohlcv_list"]
+    except Exception:
+        return None
+    return sorted((int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[5])) for r in rows)

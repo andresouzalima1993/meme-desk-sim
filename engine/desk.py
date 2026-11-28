@@ -1,29 +1,33 @@
-"""Paper-only memecoin desk. Seats: SEARCH, FLOW, RISK, WHALE, LIQUIDITY, PAPER-EXEC + JUDGE (coded rules).
-PAPER SIMULATION ONLY: never creates or uses wallets, keys, signatures or real orders. Public read-only data."""
-import json, os, time, math, datetime as dt
+"""Paper-only memecoin desk, v2. Seats: SEARCH, FLOW, RISK, WHALE, LIQUIDITY, PAPER-EXEC + JUDGE (coded rules).
+PAPER SIMULATION ONLY: never creates or uses wallets, keys, signatures or real orders. Public read-only data.
+v2 (27/11 22:30 BRT): 4 books = 2 strategies (MOMO: buy after the verdict; DIP: wait for a 15% pullback) x 2 profiles
+(CONS: US$1000, 1.5% risk sizing; AGGR: US$100, 30% of bank per entry, compounding, runners + moonbag)."""
+import json, os, time, math, random, datetime as dt
 import apis
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "data")
 STATE = os.path.join(DATA, "state.json")
-BRT = dt.timezone(dt.timedelta(hours=-3))
+BRT = dt.timezone(dt.timedelta(hours=-3))  # Brazil has no DST since 2019
 
 CFG = {
-    "start_bank": 1000.0, "size_usd": 50.0, "max_open": 6,
-    "gas_usd_per_tx": 0.15,          # base + priority fee + tip, per swap
-    "latency_slip": 0.005,           # extra slippage for being a few seconds late
-    "dex_fee": {"pumpfun": 0.0125, "pumpswap": 0.0030, "raydium": 0.0025, "meteora": 0.010, "orca": 0.0030},
-    "dex_fee_default": 0.005,
+    "size_usd": 50.0,                       # reference size for the LIQUIDITY seat's cost estimate
+    "gas_sol_per_swap": 0.002,              # 5000-lamport base + ~0.001 SOL priority + ~0.001 SOL Jito tip
+    "sol_usd_default": 140.0,
+    "entry_slip": 0.010, "exit_slip": 0.010,  # adverse latency slippage vs the freshest observed price
+    "max_liq_frac": 0.02,                   # position size capped at 2% of pool liquidity
+    "min_order_usd": 5.0,
     # SEARCH filters
-    "min_reserve_usd": 4000, "max_age_h": 72, "max_mcap": 20e6, "max_new_leads": 8,
+    "min_reserve_usd": 4000, "max_age_h": 72, "max_mcap": 20e6, "max_new_leads": 6,
     # gate (fixed, like the post)
     "gate_buy": 0.70, "gate_organic": 0.65, "gate_exit_risk": 3, "watch_recheck_min": 30,
-    # exits
-    "hard_stop": -0.30, "trail_arm": 0.20, "trail_pct": 0.25, "tp": [(0.50, 1/3), (1.00, 1/3)],
-    "time_stop_h": 24, "stale_stop_h": 12, "stale_min_gain": 0.10, "rug_liq_usd": 1000,
+    "rug_liq_usd": 1000, "gone_ticks": 2,
+    "whale_sell_pct_supply": 8.0, "whale_window_s": 330, "whale_refresh_s": 170,
+    "dip_pullback": 0.15, "dip_expire_h": 6, "dip_floor": 0.5,
     "excluded_symbols": {"APP"},
 }
 
+STRATS = ("MOMO", "DIP")
 LOGS = ["leads", "risk", "verdicts", "trades", "outcomes", "cycles"]
 
 
@@ -47,22 +51,37 @@ def log(kind, rec):
 
 def load_state():
     if os.path.exists(STATE):
-        return json.load(open(STATE))
-    return {"cash": CFG["start_bank"], "positions": {}, "pending": {}, "cands": {}, "leads": {},
-            "last_full": 0, "started": now(), "seq": 0, "api": {}}
+        s = json.load(open(STATE))
+        if s.get("version") == 2:
+            return s
+    return {"version": 2, "books": {b: new_book(b) for b in BOOKS}, "cands": {}, "leads": {}, "seen": [],
+            "last_full": 0, "started": now(), "seq": 0, "api": {}, "holders": {}, "gone": {}, "sol_usd": CFG["sol_usd_default"]}
 
 
 def save_state(s):
+    s["seen"] = s["seen"][-20000:]
     tmp = STATE + ".tmp"
     json.dump(s, open(tmp, "w"), separators=(",", ":"))
     os.replace(tmp, STATE)
 
 
-def fee_for(dex):
-    for k, v in CFG["dex_fee"].items():
-        if dex.startswith(k):
-            return v
-    return CFG["dex_fee_default"]
+def fee_for(dex, mcap=0.0):
+    """Swap fee per side. pump.fun curve ~1.25%; PumpSwap uses market-cap tiers (higher for small caps)."""
+    if dex.startswith("pumpfun"):
+        return 0.0125
+    if dex.startswith("pumpswap"):
+        return 0.0100 if mcap < 5e6 else 0.0030
+    if dex.startswith("meteora"):
+        return 0.0100
+    if dex.startswith("raydium"):
+        return 0.0025
+    if dex.startswith("orca"):
+        return 0.0030
+    return 0.0050
+
+
+def gas_usd(s):
+    return CFG["gas_sol_per_swap"] * (s.get("sol_usd") or CFG["sol_usd_default"])
 
 
 # ---------------- SEARCH seat ----------------
@@ -95,7 +114,7 @@ def search(s, t):
     # expire candidates older than 6h
     for k in [k for k, v in s["cands"].items() if t - v["first"] > 6 * 3600]:
         del s["cands"][k]
-    todo = [k for k, v in s["cands"].items() if k not in s["leads"] and t - v["checked"] >= 280]
+    todo = [k for k, v in s["cands"].items() if k not in s["seen"] and t - v["checked"] >= 280]
     todo = todo[:300]
     pairs = apis.ds_tokens(todo)
     leads = []
@@ -124,7 +143,8 @@ def search(s, t):
                "reserve_usd": round(p["reserve_usd"]), "mcap": round(p["mcap"]), "age_h": round(age_h, 2),
                "reasons": rs, "url": p["url"]}
         log("leads", rec)
-        s["leads"][k] = {"id": lid, "ts": t, "symbol": p["symbol"], "price0": p["price"], "status": "lead",
+        s["seen"].append(k)
+        s["leads"][k] = {"id": lid, "pair": p["pair"], "ts": t, "symbol": p["symbol"], "price0": p["price"], "status": "lead",
                          "outcome_due": t + 24 * 3600}
         out.append((rec, p, gtinfo.get(k)))
     stats["new_leads"] = len(out)
@@ -207,6 +227,13 @@ def risk(token, p):
         f["status"] = "missing"
     else:
         f["status"] = "dead" if fails else "clean"
+    if p.get("buys_h1", 0) > 20 and p.get("sells_h1", 0) == 0:
+        fails.append("no sells in 1h with >20 buys (possible honeypot)")
+    if rc:
+        known = rc.get("knownAccounts") or {}
+        f["_pool_accounts"] = sorted({a for a, v in known.items() if (v or {}).get("type") in ("AMM", "LOCKER")} |
+                                     {x for m in rc.get("markets") or [] for x in (m.get("pubkey"), m.get("liquidityA"), m.get("liquidityB")) if x})
+    f["status"] = "dead" if fails else f["status"]
     f["hard_fails"] = fails
     return f, whale, rc
 
@@ -230,10 +257,10 @@ def impact(usd, reserve):
 
 def liquidity(p):
     sz = CFG["size_usd"]
-    rt = impact(sz, p["reserve_usd"]) * 2 + 2 * fee_for(p["dex"]) + 2 * CFG["latency_slip"]
+    rt = impact(sz, p["reserve_usd"]) * 2 + 2 * fee_for(p["dex"], p["mcap"]) + CFG["entry_slip"] + CFG["exit_slip"] + 2 * CFG["gas_sol_per_swap"] * CFG["sol_usd_default"] / sz
     return {"liq_usd": round(p["liq_usd"]), "liq_basis": p["liq_basis"], "reserve_usd": round(p["reserve_usd"]),
             "impact_in_pct": round(100 * impact(sz, p["reserve_usd"]), 2), "dex": p["dex"],
-            "dex_fee_pct": round(100 * fee_for(p["dex"]), 2), "round_trip_cost_pct": round(100 * rt, 2),
+            "dex_fee_pct": round(100 * fee_for(p["dex"], p["mcap"]), 2), "round_trip_cost_pct": round(100 * rt, 2),
             "liq_to_mcap": round(p["liq_usd"] / p["mcap"], 3) if p["mcap"] else "missing"}
 
 
@@ -311,156 +338,409 @@ def judge(d):
             "why": why, "notes": notes}
 
 
-# ---------------- PAPER-EXEC seat ----------------
-def open_pending(s, t, lead, p, verdict):
-    if len(s["positions"]) + len(s["pending"]) >= CFG["max_open"]:
-        return "skipped: max open positions"
-    if s["cash"] < CFG["size_usd"] + CFG["gas_usd_per_tx"]:
-        return "skipped: no cash"
-    s["pending"][lead["token"]] = {"lead": lead["id"], "symbol": lead["symbol"], "signal_ts": time.time(), "signal_price": p["price"],
-                                   "buy_p": verdict["buy_p"]}
-    return "queued: entry at next observed price"
 
 
-def fill_buy(s, token, q, p, t):
-    sz = CFG["size_usd"]
-    imp = impact(sz, p["reserve_usd"])
-    fee = fee_for(p["dex"])
-    px = p["price"] * (1 + imp + CFG["latency_slip"])
-    qty = sz * (1 - fee) / px
-    cost = sz + CFG["gas_usd_per_tx"]
-    s["cash"] -= cost
-    pos = {"lead": q["lead"], "symbol": q["symbol"], "dex": p["dex"], "pair": p["pair"], "entry_ts": t,
-           "signal_ts": q["signal_ts"], "signal_price": q["signal_price"], "entry_mark": p["price"], "entry_fill": px,
-           "qty0": qty, "qty": qty, "cost": cost, "peak": p["price"], "realized": 0.0, "fees": sz * fee + CFG["gas_usd_per_tx"],
-           "slippage_usd": sz * (1 - fee) * (imp + CFG["latency_slip"]) / (1 + imp + CFG["latency_slip"]),
-           "tp_done": 0, "buy_p": q["buy_p"], "last_price": p["price"], "last_reserve": p["reserve_usd"]}
-    s["positions"][token] = pos
-    log("trades", {"ts": t, "type": "ENTRY", "token": token, "lead": q["lead"], "symbol": q["symbol"],
-                   "mark": p["price"], "fill": px, "qty": qty, "usd": sz, "impact_pct": round(100 * imp, 3),
-                   "fee_usd": round(sz * fee, 4), "gas_usd": CFG["gas_usd_per_tx"],
-                   "delay_s": round(t - q["signal_ts"]), "buy_p": q["buy_p"]})
+# ================= PAPER-EXEC (v2) =================
+LADDER = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ladder.json")))
+EXITS = {
+    "CONS": {"hard_stop": -0.30, "trail_arm": 0.20, "trail_pct": 0.25, "tp": [(0.50, 1/3), (1.00, 1/3)], "moonbag": 0.0,
+             "moon_floor": -0.30, "time_stop_h": 24, "stale_stop_h": 12, "stale_min_gain": 0.10},
+    "RUNNER": {"hard_stop": -0.35, "trail_arm": 0.60, "trail_pct": 0.40, "tp": [(2.00, 0.25)], "moonbag": 0.15,
+               "moon_floor": -0.50, "time_stop_h": 72, "stale_stop_h": 8, "stale_min_gain": 0.25},
+}
+PROFILES = {"CONS": {"start": 1000.0}, "LADDER": {"start": LADDER["start_bank"]}}
+BOOKS = [f"{st}-{pf}" for st in STRATS for pf in PROFILES]
 
 
-def sell(s, token, frac, p_price, reserve, dex, t, reason):
-    pos = s["positions"][token]
-    q = pos["qty"] if frac >= 0.999 else pos["qty0"] * frac
-    q = min(q, pos["qty"])
-    gross = q * p_price
-    if reason == "RUG":
-        proceeds, imp, fee = 0.0, 1.0, 0.0
+def new_book(name):
+    st = PROFILES[name.split("-")[1]]["start"]
+    return {"name": name, "start": st, "cash": st, "locked": 0.0, "next_lock": st * LADDER["profit_lock"]["every_multiple"],
+            "last_lock_eq": st, "positions": {}, "pending": {}, "dipwatch": {}, "traded": [], "day": brt_day(now()),
+            "day_start_eq": st, "halted": False, "max_total": st, "ruined": False}
+
+
+def liq_value(pos, s=None):
+    if pos.get("qty", 0) <= 0:
+        return 0.0
+    g = pos["qty"] * pos.get("last_price", pos["entry_mark"])
+    v = g * (1 - impact(g, pos.get("last_reserve", 1e9)) - CFG["exit_slip"]) * (1 - fee_for(pos["dex"], pos.get("mcap", 0)))
+    return max(0.0, v - (gas_usd(s) if s else 0.3))
+
+
+def book_eq(b, s=None):
+    """Trading equity (cash + open positions at liquidation value). Locked profits are excluded."""
+    return b["cash"] + sum(liq_value(p, s) for p in b["positions"].values())
+
+
+def rules_for(b, s=None):
+    """Sizing + exit rules for a book right now (the ladder rung for LADDER)."""
+    prof = b["name"].split("-")[1]
+    eq = book_eq(b, s)
+    if prof == "CONS":
+        return {"rung": "CONS", "sizing": "risk", "risk_pct": 0.015, "stop_dist": 0.30, "max_open": 6, "daily_loss": 0.05,
+                "exits": "CONS", "eq": eq, "multiple": (eq + b["locked"]) / b["start"]}
+    m = (eq + b["locked"]) / b["start"]
+    for r in LADDER["rungs"]:
+        if m >= r["from_x"] and (r["to_x"] is None or m < r["to_x"]):
+            out = dict(r, rung=r["name"], eq=eq, multiple=m)
+            if r.get("sizing") != "risk":
+                w = 0 if r["to_x"] is None else (m - r["from_x"]) / (r["to_x"] - r["from_x"])
+                out["sizing"], out["frac"] = "frac", r["frac_start"] + (r["frac_end"] - r["frac_start"]) * max(0, min(1, w))
+            return out
+    return None
+
+
+def size_for(b, r, p, s):
+    if r["sizing"] == "risk":
+        sz = r["eq"] * r["risk_pct"] / r["stop_dist"]
     else:
-        imp = impact(gross, reserve)
-        fee = fee_for(dex)
-        proceeds = max(0.0, gross * (1 - imp - CFG["latency_slip"]) * (1 - fee) - CFG["gas_usd_per_tx"])
-        pos["fees"] += gross * fee + CFG["gas_usd_per_tx"]
-        pos["slippage_usd"] += gross * (imp + CFG["latency_slip"])
+        sz = r["eq"] * r["frac"]
+    sz = min(sz, CFG["max_liq_frac"] * p["liq_usd"], b["cash"] - gas_usd(s))
+    return sz
+
+
+def can_open(b, tok, r):
+    if b["ruined"]: return "book ruined"
+    if b["halted"]: return "daily loss limit hit"
+    if tok in b["traded"] or tok in b["positions"] or tok in b["pending"]: return "already traded this token"
+    if len(b["positions"]) + len(b["pending"]) >= r["max_open"]: return "max open positions"
+    return ""
+
+
+def open_position(s, b, tok, lead, p, ref, t, signal_ts, how, buy_p):
+    r = rules_for(b, s)
+    why = can_open(b, tok, r)
+    sz = size_for(b, r, p, s) if not why else 0
+    if not why and sz < CFG["min_order_usd"]:
+        why = f"size {sz:.2f} below min order"
+    if why:
+        log("trades", {"ts": t, "type": "ENTRY_SKIPPED", "book": b["name"], "token": tok, "lead": lead, "reason": why})
+        return
+    imp = impact(sz, p["reserve_usd"])
+    fee = fee_for(p["dex"], p["mcap"])
+    fill = ref * (1 + CFG["entry_slip"] + imp)
+    qty = sz * (1 - fee) / fill
+    g = gas_usd(s)
+    b["cash"] -= sz + g
+    b["traded"].append(tok)
+    b["positions"][tok] = {"lead": lead, "symbol": p["symbol"], "dex": p["dex"], "pair": p["pair"], "mcap": p["mcap"],
+                           "entry_ts": t, "signal_ts": signal_ts, "entry_mark": ref, "entry_fill": fill, "qty0": qty, "qty": qty,
+                           "cost": sz + g, "size": sz, "peak": ref, "realized": 0.0, "fees": sz * fee + g,
+                           "slippage_usd": sz * (1 - fee) * (CFG["entry_slip"] + imp) / (1 + CFG["entry_slip"] + imp),
+                           "tp_done": 0, "moon_only": False, "buy_p": buy_p, "last_price": ref, "last_reserve": p["reserve_usd"],
+                           "last_bar_ts": int(t // 60 * 60), "rules": EXITS[r["exits"]], "rung": r["rung"], "how": how}
+    log("trades", {"ts": t, "type": "ENTRY", "book": b["name"], "token": tok, "lead": lead, "symbol": p["symbol"], "how": how,
+                   "ref": ref, "fill": fill, "usd": round(sz, 4), "gas_usd": round(g, 4), "fee_usd": round(sz * fee, 4),
+                   "impact_pct": round(100 * imp, 3), "delay_s": round(t - signal_ts), "buy_p": buy_p, "rung": r["rung"],
+                   "pct_of_bank": round(100 * sz / max(1e-9, r["eq"]), 1)})
+
+
+def sell(s, b, tok, q, ref, t, reason, reserve=None):
+    pos = b["positions"][tok]
+    q = min(q, pos["qty"])
+    gross = q * ref
+    if reason == "RUG" or ref <= 0:
+        proceeds, imp = 0.0, 1.0
+    else:
+        imp = impact(gross, reserve if reserve is not None else pos["last_reserve"])
+        fee = fee_for(pos["dex"], pos["mcap"])
+        g = gas_usd(s)
+        proceeds = max(0.0, gross * (1 - imp - CFG["exit_slip"]) * (1 - fee) - g)
+        pos["fees"] += gross * fee + g
+        pos["slippage_usd"] += gross * (imp + CFG["exit_slip"])
     pos["qty"] -= q
     pos["realized"] += proceeds
-    s["cash"] += proceeds
-    log("trades", {"ts": t, "type": "EXIT", "reason": reason, "token": token, "lead": pos["lead"], "symbol": pos["symbol"],
-                   "mark": p_price, "qty": q, "proceeds": round(proceeds, 4), "impact_pct": round(100 * imp, 3)})
+    b["cash"] += proceeds
+    log("trades", {"ts": t, "type": "EXIT", "book": b["name"], "reason": reason, "token": tok, "lead": pos["lead"],
+                   "symbol": pos["symbol"], "ref": ref, "qty": q, "proceeds": round(proceeds, 4), "impact_pct": round(100 * imp, 3)})
     if pos["qty"] <= pos["qty0"] * 1e-6:
         pnl = pos["realized"] - pos["cost"]
-        log("trades", {"ts": t, "type": "CLOSE", "token": token, "lead": pos["lead"], "symbol": pos["symbol"],
+        log("trades", {"ts": t, "type": "CLOSE", "book": b["name"], "token": tok, "lead": pos["lead"], "symbol": pos["symbol"],
                        "entry_ts": pos["entry_ts"], "cost": round(pos["cost"], 4), "proceeds": round(pos["realized"], 4),
                        "pnl": round(pnl, 4), "ret_pct": round(100 * pnl / pos["cost"], 2), "reason": reason,
-                       "fees": round(pos["fees"], 4), "slippage_usd": round(pos["slippage_usd"], 4),
+                       "fees": round(pos["fees"], 4), "slippage_usd": round(pos["slippage_usd"], 4), "rung": pos["rung"],
                        "peak_ret_pct": round(100 * (pos["peak"] / pos["entry_mark"] - 1), 1), "buy_p": pos["buy_p"],
-                       "hold_h": round((t - pos["entry_ts"]) / 3600, 2)})
-        del s["positions"][token]
+                       "hold_h": round((t - pos["entry_ts"]) / 3600, 2), "how": pos["how"]})
+        del b["positions"][tok]
 
 
-def mark(s, t):
-    """Every minute: fill pending entries at the next observed price, then manage exits."""
-    toks = list(s["pending"]) + list(s["positions"])
-    if not toks:
-        return 0
-    pr = apis.ds_tokens(toks)
-    for tok, q in list(s["pending"].items()):
-        p = pr.get(tok)
-        if t - q["signal_ts"] < 30:
-            continue
-        del s["pending"][tok]
-        if not isinstance(p, dict):
-            log("trades", {"ts": t, "type": "ENTRY_SKIPPED", "token": tok, "lead": q["lead"], "symbol": q["symbol"],
-                           "reason": "no price on next observation"})
-            continue
-        fill_buy(s, tok, q, p, t)
-    for tok, pos in list(s["positions"].items()):
-        p = pr.get(tok)
-        if p == "error":
-            continue  # API hiccup, do not act
-        gone = not isinstance(p, dict)
-        if not gone:
-            pos["last_price"], pos["last_reserve"], pos["last_ts"] = p["price"], p["reserve_usd"], t
-            pos["peak"] = max(pos["peak"], p["price"])
-        if gone or p["liq_usd"] < CFG["rug_liq_usd"] or p["price"] <= pos["entry_mark"] * 0.10:
-            pos["missing_count"] = pos.get("missing_count", 0) + 1 if gone else 99
-            if pos["missing_count"] >= 3:
-                sell(s, tok, 1.0, 0.0, 0.0, pos["dex"], t, "RUG")
-            continue
-        pos["missing_count"] = 0
-        px, ret = p["price"], p["price"] / pos["entry_mark"] - 1
-        peak_ret = pos["peak"] / pos["entry_mark"] - 1
-        if ret <= CFG["hard_stop"]:
-            sell(s, tok, 1.0, px, p["reserve_usd"], p["dex"], t, "STOP"); continue
-        while pos["tp_done"] < len(CFG["tp"]) and ret >= CFG["tp"][pos["tp_done"]][0]:
-            lvl, fr = CFG["tp"][pos["tp_done"]]
+def step_bar(pos, bar, R):
+    """Apply exit rules to one OHLC bar, conservatively: stop is checked first (if stop and target are both inside the
+    bar, the stop wins), stops fill at the worse of the stop level and the bar close (gap-through: at the open if it opened
+    below), targets fill at the lower of the level and the close; peak updates only after the checks.
+    Returns [(qty, ref_price, reason)] and mutates pos (qty, peak, tp_done, moon_only)."""
+    ts, o, h, l, c = bar[:5]
+    e = pos["entry_mark"]
+    out = []
+    moon_q = pos["qty0"] * R["moonbag"]
+    if pos["moon_only"]:
+        stop = e * (1 + R["moon_floor"])
+    else:
+        stop = e * (1 + R["hard_stop"])
+        if pos["peak"] >= e * (1 + R["trail_arm"]):
+            stop = max(stop, pos["peak"] * (1 - R["trail_pct"]))
+    if l <= stop:
+        ref = min(stop, c, o if o < stop else float("inf"))
+        trailing = (not pos["moon_only"]) and stop > e * (1 + R["hard_stop"])
+        if trailing and moon_q > 0 and pos["qty"] > moon_q:
+            q = pos["qty"] - moon_q
+            pos["moon_only"] = True
+            reason = "TRAIL (moonbag kept)"
+        else:
+            q = pos["qty"]
+            reason = "MOON FLOOR" if pos["moon_only"] else ("TRAIL" if trailing else "STOP")
+        pos["qty"] -= q
+        out.append((q, ref, reason))
+        if pos["qty"] <= pos["qty0"] * 1e-6:
+            return out
+    else:
+        while pos["tp_done"] < len(R["tp"]) and h >= e * (1 + R["tp"][pos["tp_done"]][0]):
+            lvl, fr = R["tp"][pos["tp_done"]]
             pos["tp_done"] += 1
-            sell(s, tok, fr, px, p["reserve_usd"], p["dex"], t, f"TP+{int(lvl*100)}%")
-        if tok not in s["positions"]:
+            q = min(pos["qty"], pos["qty0"] * fr)
+            pos["qty"] -= q
+            out.append((q, min(e * (1 + lvl), c), f"TP+{int(lvl * 100)}%"))
+    pos["peak"] = max(pos["peak"], h)
+    age = (ts + 60 - pos["entry_ts"]) / 3600
+    if pos["qty"] > pos["qty0"] * 1e-6 and (age >= R["time_stop_h"] or
+                                            (age >= R["stale_stop_h"] and not pos["moon_only"] and pos["peak"] < e * (1 + R["stale_min_gain"]))):
+        out.append((pos["qty"], c, "TIME"))
+        pos["qty"] = 0
+    return out
+
+
+def observe(s, t):
+    """Freshest view of every token any book cares about: DEX Screener pair + GeckoTerminal 1-min bars."""
+    toks = set()
+    for b in s["books"].values():
+        toks |= set(b["positions"]) | set(b["pending"]) | set(b["dipwatch"])
+    if not toks:
+        return {}
+    ds = apis.ds_tokens(list(toks))
+    pos_toks = {k for b in s["books"].values() for k in b["positions"]}
+    obs, gt_calls = {}, 0
+    tick = int(t // 60)
+    for k in sorted(toks, key=lambda k: k not in pos_toks):
+        p = ds.get(k)
+        o = {"p": p if isinstance(p, dict) else None, "ds_state": "ok" if isinstance(p, dict) else ("error" if p == "error" else "gone"), "bars": None}
+        if isinstance(p, dict):
+            if p.get("sol_usd"):
+                s["sol_usd"] = p["sol_usd"]
+            if (k in pos_toks or tick % 3 == 0) and gt_calls < 14:
+                o["bars"] = apis.gt_ohlcv(p["pair"], limit=15)
+                gt_calls += 1
+            closes = [o["bars"][-1][4]] if o["bars"] else []
+            o["px_hi"] = max([p["price"]] + closes)   # adverse for buys
+            o["px_lo"] = min([p["price"]] + closes)   # adverse for sells
+        obs[k] = o
+    return obs
+
+
+def done_bars(o, after, t):
+    """Completed bars after `after`; falls back to one synthetic bar from the DEX Screener price."""
+    if o["bars"]:
+        return [b for b in o["bars"] if b[0] > after and b[0] + 60 <= t]
+    if o["p"]:
+        px = o["p"]["price"]
+        m = int(t // 60 * 60) - 60
+        return [(m, px, px, px, px, 0)] if m > after else []
+    return []
+
+
+def whale_check(s, t):
+    """WHALE EXIT: refresh RugCheck top holders for tokens in position; flag if a holder dropped > 8% of supply in ~5 min."""
+    flagged = {}
+    toks = {k for b in s["books"].values() for k in b["positions"]}
+    for k in list(s["holders"]):
+        if k not in toks:
+            del s["holders"][k]
+    for k in toks:
+        snaps = s["holders"].setdefault(k, [])
+        if snaps and t - snaps[-1][0] < CFG["whale_refresh_s"]:
             continue
-        if peak_ret >= CFG["trail_arm"] and px <= pos["peak"] * (1 - CFG["trail_pct"]):
-            sell(s, tok, 1.0, px, p["reserve_usd"], p["dex"], t, "TRAIL"); continue
-        age = (t - pos["entry_ts"]) / 3600
-        if age >= CFG["time_stop_h"] or (age >= CFG["stale_stop_h"] and peak_ret < CFG["stale_min_gain"]):
-            sell(s, tok, 1.0, px, p["reserve_usd"], p["dex"], t, "TIME")
-    return len(toks)
+        rc = apis.rugcheck(k)
+        if not rc or rc.get("topHolders") is None:
+            continue
+        skip = set((s["leads"].get(k) or {}).get("pool_accts") or [])
+        known = rc.get("knownAccounts") or {}
+        skip |= {a for a, v in known.items() if (v or {}).get("type") in ("AMM", "LOCKER")}
+        for m in rc.get("markets") or []:
+            skip |= {m.get("pubkey"), m.get("liquidityA"), m.get("liquidityB")}
+        hs = {h["owner"]: h.get("pct", 0) for h in rc["topHolders"] if h.get("owner") not in skip and h.get("address") not in skip}
+        floor = min(hs.values()) if len(rc["topHolders"]) >= 20 and hs else 0.0
+        snaps.append([t, hs, floor])
+        del snaps[:-6]
+        old = [x for x in snaps[:-1] if CFG["whale_window_s"] * 0.7 <= t - x[0] <= CFG["whale_window_s"] * 2.2]
+        if not old:
+            continue
+        o_ts, o_hs, _ = old[-1]
+        for own, pct in o_hs.items():
+            drop = pct - hs.get(own, floor)
+            if drop > CFG["whale_sell_pct_supply"]:
+                flagged[k] = f"holder {own[:6]}… sold {drop:.1f}% of supply in {round((t - o_ts) / 60)} min"
+                break
+    return flagged
 
 
-# ---------------- 24h outcomes for every lead ----------------
+def manage(s, t):
+    """Every minute: day roll, entries (MOMO pending, DIP pullbacks), exits on 1-min bars, rugs, whale exits, profit lock."""
+    obs = observe(s, t)
+    whales = whale_check(s, t) if any(b["positions"] for b in s["books"].values()) else {}
+    day = brt_day(t)
+    for b in s["books"].values():
+        if b["day"] != day:
+            b["day"], b["day_start_eq"], b["halted"] = day, book_eq(b, s), False
+        # MOMO: enter at the first fresh observation after the verdict (adverse of DS / GT close), never the signal price
+        for tok, q in list(b["pending"].items()):
+            if t - q["signal_ts"] < 45:
+                continue
+            del b["pending"][tok]
+            o = obs.get(tok)
+            if not o or not o["p"]:
+                log("trades", {"ts": t, "type": "ENTRY_SKIPPED", "book": b["name"], "token": tok, "lead": q["lead"], "reason": "no fresh price"})
+                continue
+            open_position(s, b, tok, q["lead"], o["p"], o["px_hi"], t, q["signal_ts"], "after verdict", q["buy_p"])
+        # DIP: wait for a 15% pullback from the post-signal high
+        for tok, w in list(b["dipwatch"].items()):
+            o = obs.get(tok)
+            if t > w["expire"]:
+                del b["dipwatch"][tok]
+                log("trades", {"ts": t, "type": "DIP_EXPIRED", "book": b["name"], "token": tok, "lead": w["lead"]})
+                continue
+            if not o or not o["p"]:
+                continue
+            for bar in done_bars(o, w["last_bar_ts"], t):
+                w["last_bar_ts"] = bar[0]
+                trig = w["high"] * (1 - CFG["dip_pullback"])
+                if bar[3] <= trig:
+                    del b["dipwatch"][tok]
+                    if bar[4] < w["signal_price"] * CFG["dip_floor"] or o["p"]["reserve_usd"] < CFG["min_reserve_usd"]:
+                        log("trades", {"ts": t, "type": "ENTRY_SKIPPED", "book": b["name"], "token": tok, "lead": w["lead"],
+                                       "reason": "pullback too deep / liquidity gone (falling knife)"})
+                    else:
+                        open_position(s, b, tok, w["lead"], o["p"], bar[4], t,
+                                      w["signal_ts"], f"dip -{int(CFG['dip_pullback']*100)}% from {w['high']:.3g}", w["buy_p"])
+                    break
+                w["high"] = max(w["high"], bar[2])
+        # exits
+        for tok, pos in list(b["positions"].items()):
+            o = obs.get(tok)
+            if not o or o["ds_state"] == "error":
+                continue
+            if o["ds_state"] == "gone" and not o["bars"]:
+                s["gone"][tok] = s["gone"].get(tok, 0) + 1
+                if s["gone"][tok] >= CFG["gone_ticks"]:
+                    sell(s, b, tok, pos["qty"], 0.0, t, "RUG")
+                continue
+            s["gone"].pop(tok, None)
+            p = o["p"]
+            pos["last_reserve"], pos["mcap"] = p["reserve_usd"], p["mcap"] or pos["mcap"]
+            if p["liq_usd"] < CFG["rug_liq_usd"]:
+                sell(s, b, tok, pos["qty"], 0.0, t, "RUG"); continue
+            for bar in done_bars(o, pos["last_bar_ts"], t):
+                pos["last_bar_ts"] = bar[0]
+                for q, ref, why in step_bar(pos, bar, pos["rules"]):
+                    if tok not in b["positions"]:
+                        break
+                    pos["qty"] += q          # sell() removes it again, with costs
+                    sell(s, b, tok, q, ref, t, why, p["reserve_usd"])
+                if tok not in b["positions"]:
+                    break
+            if tok not in b["positions"]:
+                continue
+            pos["last_price"] = o["px_lo"]
+            if tok in whales:
+                sell(s, b, tok, pos["qty"], o["px_lo"], t, "WHALE EXIT: " + whales[tok], p["reserve_usd"])
+        # daily loss limit, profit lock, ruin
+        r = rules_for(b, s)
+        eq = r["eq"]
+        if eq < b["day_start_eq"] * (1 - r["daily_loss"]) and not b["halted"]:
+            b["halted"] = True
+            log("trades", {"ts": t, "type": "HALT", "book": b["name"], "reason": f"daily loss limit {int(r['daily_loss']*100)}%"})
+        if b["name"].endswith("LADDER"):
+            total = eq + b["locked"]
+            if total >= b["next_lock"]:
+                amt = min(b["cash"], LADDER["profit_lock"]["lock_frac_of_new_gains"] * (total - b["last_lock_eq"]))
+                if amt > 0:
+                    b["cash"] -= amt; b["locked"] += amt
+                    log("trades", {"ts": t, "type": "LOCK", "book": b["name"], "usd": round(amt, 2), "total": round(total, 2)})
+                b["last_lock_eq"] = total
+                while b["next_lock"] <= total:
+                    b["next_lock"] *= LADDER["profit_lock"]["every_multiple"]
+        b["max_total"] = max(b.get("max_total", b["start"]), eq + b["locked"])
+        if eq < LADDER["ruin_below_usd"] and not b["positions"] and not b["ruined"]:
+            b["ruined"] = True
+            log("trades", {"ts": t, "type": "RUIN", "book": b["name"], "eq": round(eq, 2)})
+
+
+# ---------------- 24h outcomes: every lead re-run through the SAME exit rules (shadow trade) ----------------
+def shadow(bars, lead, R, t0):
+    if not bars:
+        return None
+    first = [b for b in bars if b[0] >= t0 + 60]
+    if not first:
+        return None
+    ref = max(first[0][1], lead["price0"])           # first observed price after the decision, never earlier
+    sz = 50.0
+    res = lead.get("reserve", 1e9)
+    fee = fee_for(lead.get("dex", ""), lead.get("mcap", 0))
+    fill = ref * (1 + CFG["entry_slip"] + impact(sz, res))
+    pos = {"entry_mark": ref, "entry_ts": t0, "qty0": 1.0, "qty": 1.0, "peak": ref, "tp_done": 0, "moon_only": False}
+    qty = sz * (1 - fee) / fill
+    proceeds = 0.0
+    for bar in first:
+        for q, px, why in step_bar(pos, bar, R):
+            g = q * qty * px
+            proceeds += g * (1 - impact(g, res) - CFG["exit_slip"]) * (1 - fee)
+        if pos["qty"] <= 1e-9:
+            break
+    if pos["qty"] > 1e-9:
+        g = pos["qty"] * qty * first[-1][4]
+        proceeds += g * (1 - impact(g, res) - CFG["exit_slip"]) * (1 - fee)
+    return round(proceeds / sz - 1, 4)
+
+
 def outcomes(s, t):
-    due = [k for k, v in s["leads"].items() if not v.get("outcome") and t >= v["outcome_due"]][:120]
+    due = [k for k, v in s["leads"].items() if not v.get("outcome") and t >= v["outcome_due"]]
+    due = sorted(due, key=lambda k: s["leads"][k]["ts"])[:10]
     if not due:
         return 0
     pr = apis.ds_tokens(due)
+    n = 0
     for k in due:
         v = s["leads"][k]
         p = pr.get(k)
         if p == "error":
             continue
+        bars = apis.gt_ohlcv(v.get("pair") or (p or {}).get("pair", ""), "minute", 5, 300, before=v["ts"] + 86400 + 300) if (v.get("pair") or isinstance(p, dict)) else None
+        if bars:
+            bars = [b for b in bars if v["ts"] <= b[0] <= v["ts"] + 86400]
         if isinstance(p, dict):
             ret = p["price"] / v["price0"] - 1
             dead = p["liq_usd"] < CFG["rug_liq_usd"] or ret <= -0.9
         else:
             ret, dead = -1.0, True
-        v["outcome"] = {"ret_24h": round(ret, 4), "dead": dead, "green": (ret > 0 and not dead)}
-        log("outcomes", {"ts": t, "lead": v["id"], "token": k, "symbol": v["symbol"], "status": v["status"],
-                         "buy_p": v.get("buy_p"), "risk": v.get("risk"), "ret_24h_pct": round(100 * ret, 2),
-                         "dead": dead, "green": ret > 0 and not dead})
-    # prune resolved leads older than 3 days from state (they stay in the logs)
+        sc = shadow(bars, v, EXITS["CONS"], v["ts"]) if bars else None
+        sr = shadow(bars, v, EXITS["RUNNER"], v["ts"]) if bars else None
+        if dead:
+            sc = -1.0 if sc is None else min(sc, sc)   # bars stop before the rug: remaining value is not recoverable
+        v["outcome"] = {"ret_24h": round(ret, 4), "dead": dead}
+        log("outcomes", {"ts": t, "lead": v["id"], "token": k, "symbol": v["symbol"], "status": v["status"], "buy_p": v.get("buy_p"),
+                         "risk": v.get("risk"), "ret_24h_pct": round(100 * ret, 2), "dead": dead, "green": ret > 0 and not dead,
+                         "shadow_cons_pct": None if sc is None else round(100 * sc, 2),
+                         "shadow_runner_pct": None if sr is None else round(100 * sr, 2), "bars": len(bars or [])})
+        n += 1
     for k in [k for k, v in s["leads"].items() if v.get("outcome") and t - v["ts"] > 3 * 86400]:
         del s["leads"][k]
-    return len(due)
-
-
-def liq_value(pos):
-    if not pos.get("qty"):
-        return 0.0
-    g = pos["qty"] * pos.get("last_price", pos["entry_mark"])
-    return max(0.0, g * (1 - impact(g, pos.get("last_reserve", 1e9)) - CFG["latency_slip"]) * (1 - fee_for(pos["dex"])) - CFG["gas_usd_per_tx"])
-
-
-def equity(s):
-    pend = sum(CFG["size_usd"] for _ in s["pending"]) * 0  # pending entries hold no cash yet
-    return s["cash"] + sum(liq_value(p) for p in s["positions"].values()) + pend
+    return n
 
 
 # ---------------- full cycle ----------------
 def evaluate(s, t, rec, p, gt, recheck=False):
     lead = s["leads"][rec["token"]]
+    lead.update({"reserve": p["reserve_usd"], "dex": p["dex"], "mcap": p["mcap"]})
     rk, wh, rc = risk(rec["token"], p)
+    lead["pool_accts"] = rk.pop("_pool_accounts", [])
     if recheck and isinstance(rk.get("holders"), int) and isinstance(lead.get("holders0"), int):
         rk["holder_growth_30m"] = rk["holders"] - lead["holders0"]
         if rk["holder_growth_30m"] > 0:
@@ -471,16 +751,20 @@ def evaluate(s, t, rec, p, gt, recheck=False):
                  "status": rk["status"], "hard_fails": rk["hard_fails"], "facts": rk, "whale": wh})
     dossier = {"lead": rec, "flow": flow(p, gt), "risk": rk, "whale": wh, "liquidity": liquidity(p), "recheck": recheck}
     v = judge(dossier)
-    lead["risk"] = rk["status"]
-    lead["buy_p"] = v["buy_p"]
+    tv = time.time()                                  # decision time = after RISK + JUDGE finished
+    lead["risk"], lead["buy_p"] = rk["status"], v["buy_p"]
     lead["status"] = "killed" if rk["status"] == "dead" else v["action"]
-    exec_note = ""
     if v["action"] == "buy":
-        exec_note = open_pending(s, t, rec, p, v)
+        for b in s["books"].values():
+            if b["name"].startswith("MOMO"):
+                b["pending"][rec["token"]] = {"lead": rec["id"], "signal_ts": tv, "buy_p": v["buy_p"]}
+            else:
+                b["dipwatch"][rec["token"]] = {"lead": rec["id"], "signal_ts": tv, "signal_price": p["price"], "high": p["price"],
+                                               "expire": tv + CFG["dip_expire_h"] * 3600, "last_bar_ts": int(tv // 60 * 60), "buy_p": v["buy_p"]}
     if v["action"] == "watch":
         lead["recheck_due"] = t + CFG["watch_recheck_min"] * 60
-    log("verdicts", {"ts": t, "lead": rec["id"], "token": rec["token"], "symbol": rec["symbol"], "recheck": recheck,
-                     "risk": rk["status"], **v, "exec": exec_note, "dossier": dossier})
+    log("verdicts", {"ts": t, "decided_ts": round(tv), "lead": rec["id"], "token": rec["token"], "symbol": rec["symbol"],
+                     "recheck": recheck, "risk": rk["status"], **v, "dossier": dossier})
     return v
 
 
@@ -493,7 +777,6 @@ def full_cycle(s, t):
         if s["leads"][rec["token"]]["status"] == "killed": counts["killed"] += 1
         if s["leads"][rec["token"]].get("risk") == "missing": counts["risk_missing"] += 1
         counts[v["action"]] += 1
-    # re-ask watched leads once
     due = [k for k, v in s["leads"].items() if v["status"] == "watch" and t >= v.get("recheck_due", 1e18)]
     rech = 0
     if due:
@@ -511,13 +794,15 @@ def full_cycle(s, t):
                    "url": p["url"]}
             v = evaluate(s, t, rec, p, None, recheck=True)
             if v["action"] == "watch":
-                v["action"] = "pass"; lv["status"] = "pass"
+                lv["status"] = "pass"
             rech += 1
     no = outcomes(s, t)
     s["api"] = apis.STATS
-    st["equity"] = round(equity(s), 2)
-    cyc = {"ts": t, **st, **counts, "rechecks": rech, "outcomes_resolved": no, "open": len(s["positions"]),
-           "cash": round(s["cash"], 2), "secs": round(time.time() - t0, 1),
+    books = {}
+    for b in s["books"].values():
+        r = rules_for(b, s)
+        books[b["name"]] = {"eq": round(r["eq"], 4), "locked": round(b["locked"], 4), "open": len(b["positions"]), "rung": r["rung"]}
+    cyc = {"ts": t, **st, **counts, "rechecks": rech, "outcomes_resolved": no, "books": books, "secs": round(time.time() - t0, 1),
            "api": {h: dict(v) for h, v in apis.STATS.items()}}
     log("cycles", cyc)
     s["last_full"] = t
@@ -529,13 +814,8 @@ def tick(full=False):
     t = now()
     if full or t - s.get("last_full", 0) >= 290:
         cyc = full_cycle(s, t)
-        print(f"{iso(t)} BRT full cycle: {json.dumps({k: v for k, v in cyc.items() if k != 'api'})}")
-    n = mark(s, time.time())
+        print(f"{iso(t)} BRT full cycle: {json.dumps({k: v for k, v in cyc.items() if k != 'api'})}", flush=True)
+    manage(s, time.time())
     s["last_mark"] = time.time()
     save_state(s)
-    return n
-
-
-if __name__ == "__main__":
-    import sys
-    tick(full="--full" in sys.argv)
+    return s
