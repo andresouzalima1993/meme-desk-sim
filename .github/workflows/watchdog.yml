@@ -1,0 +1,21 @@
+name: desk-watchdog
+# Restarts the desk loop if the chain died. Never touches data.
+on:
+  schedule:
+    - cron: '*/30 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: write
+jobs:
+  watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Restart the loop if it is not running
+        run: |
+          n=$(gh run list --repo "${{ github.repository }}" --workflow desk-loop --json status --jq '[.[] | select(.status=="in_progress" or .status=="queued" or .status=="pending" or .status=="waiting")] | length')
+          echo "active or queued desk-loop runs: $n"
+          if [ "$n" = "0" ]; then gh workflow run desk-loop --repo "${{ github.repository }}" -f loop_minutes=330 --ref main && echo "loop restarted"; fi

@@ -1,0 +1,38 @@
+name: desk-loop
+# Paper simulation only: public read-only market data; no wallets, keys, signing or orders.
+# One job loops ~5h30 (marks every minute, full cycle every 5 min, publish every 10 min), then re-dispatches itself.
+# Concurrency group with cancel-in-progress=false: the successor waits as pending and starts when this run ends.
+on:
+  workflow_dispatch:
+    inputs:
+      loop_minutes:
+        description: 'minutes to loop before handing over'
+        required: false
+        default: '330'
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: desk-loop
+  cancel-in-progress: false
+jobs:
+  loop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: git identity
+        run: |
+          git config user.name "desk-runner"
+          git config user.email "desk-runner@users.noreply.github.com"
+      - name: Desk loop (paper only)
+        working-directory: engine
+        run: python -u runner.py "${{ github.event.inputs.loop_minutes || '330' }}"
+      - name: Hand over to the next loop run
+        if: always()
+        run: gh workflow run desk-loop -f loop_minutes=330 --ref main
