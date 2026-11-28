@@ -1,11 +1,43 @@
 {
-  "_doc": "De-risking ladder for the LADDER profile (small bank, aggressive at first). multiple = (trading equity + locked) / start bank.",
+  "_doc": "De-risking ladder. multiple = (trading equity + locked) / start bank, so thresholds are relative to each book's own start. MAIN desk starts at US$ 1,000; the shadow LADDER books start at US$ 100.",
   "start_bank": 100.0,
   "rungs": [
-    {"name": "R1 aggressive", "from_x": 0.0, "to_x": 3.0, "frac_start": 0.30, "frac_end": 0.30, "max_open": 3, "daily_loss": 0.40, "exits": "RUNNER"},
-    {"name": "R2 taper", "from_x": 3.0, "to_x": 10.0, "frac_start": 0.30, "frac_end": 0.06, "max_open": 3, "daily_loss": 0.20, "exits": "RUNNER"},
-    {"name": "R3 conservative", "from_x": 10.0, "to_x": null, "sizing": "risk", "risk_pct": 0.015, "stop_dist": 0.30, "max_open": 6, "daily_loss": 0.05, "exits": "CONS"}
+    {
+      "name": "R1 aggressive",
+      "from_x": 0.0,
+      "to_x": 3.0,
+      "frac_start": 0.3,
+      "frac_end": 0.3,
+      "max_open": 3,
+      "daily_loss": 0.4,
+      "exits": "RUNNER"
+    },
+    {
+      "name": "R2 taper",
+      "from_x": 3.0,
+      "to_x": 10.0,
+      "frac_start": 0.3,
+      "frac_end": 0.06,
+      "max_open": 3,
+      "daily_loss": 0.2,
+      "exits": "RUNNER"
+    },
+    {
+      "name": "R3 conservative",
+      "from_x": 10.0,
+      "to_x": null,
+      "sizing": "risk",
+      "risk_pct": 0.015,
+      "stop_dist": 0.3,
+      "max_open": 6,
+      "daily_loss": 0.05,
+      "exits": "CONS"
+    }
   ],
-  "profit_lock": {"every_multiple": 2.0, "lock_frac_of_new_gains": 0.33},
-  "ruin_below_usd": 5.0
+  "profit_lock": {
+    "every_multiple": 2.0,
+    "lock_frac_of_new_gains": 0.33
+  },
+  "ruin_below_usd": 5.0,
+  "main_start_bank": 1000.0
 }

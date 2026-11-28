@@ -53,6 +53,9 @@ def load_state():
     if os.path.exists(STATE):
         s = json.load(open(STATE))
         if s.get("version") == 2:
+            for name in BOOKS:
+                if name not in s["books"]:
+                    s["books"][name] = new_book(name)
             return s
     return {"version": 2, "books": {b: new_book(b) for b in BOOKS}, "cands": {}, "leads": {}, "seen": [],
             "last_full": 0, "started": now(), "seq": 0, "api": {}, "holders": {}, "gone": {}, "sol_usd": CFG["sol_usd_default"]}
@@ -349,14 +352,28 @@ EXITS = {
                "moon_floor": -0.50, "time_stop_h": 72, "stale_stop_h": 8, "stale_min_gain": 0.25},
 }
 PROFILES = {"CONS": {"start": 1000.0}, "LADDER": {"start": LADDER["start_bank"]}}
-BOOKS = [f"{st}-{pf}" for st in STRATS for pf in PROFILES]
+# MAIN = the desk André follows: US$ 1,000, de-risking ladder, entries right after the verdict (MOMO).
+# The other four are shadow comparison books on the same signals.
+BOOK_META = {"MAIN": {"strategy": "MOMO", "profile": "LADDER", "start": LADDER["main_start_bank"]}}
+for _st in STRATS:
+    for _pf in PROFILES:
+        BOOK_META[f"{_st}-{_pf}"] = {"strategy": _st, "profile": _pf, "start": PROFILES[_pf]["start"]}
+BOOKS = list(BOOK_META)
+
+
+def prof_of(name):
+    return BOOK_META[name]["profile"]
+
+
+def strat_of(name):
+    return BOOK_META[name]["strategy"]
 
 
 def new_book(name):
-    st = PROFILES[name.split("-")[1]]["start"]
+    st = BOOK_META[name]["start"]
     return {"name": name, "start": st, "cash": st, "locked": 0.0, "next_lock": st * LADDER["profit_lock"]["every_multiple"],
             "last_lock_eq": st, "positions": {}, "pending": {}, "dipwatch": {}, "traded": [], "day": brt_day(now()),
-            "day_start_eq": st, "halted": False, "max_total": st, "ruined": False}
+            "day_start_eq": st, "halted": False, "max_total": st, "ruined": False, "started": now()}
 
 
 def liq_value(pos, s=None):
@@ -374,7 +391,7 @@ def book_eq(b, s=None):
 
 def rules_for(b, s=None):
     """Sizing + exit rules for a book right now (the ladder rung for LADDER)."""
-    prof = b["name"].split("-")[1]
+    prof = prof_of(b["name"])
     eq = book_eq(b, s)
     if prof == "CONS":
         return {"rung": "CONS", "sizing": "risk", "risk_pct": 0.015, "stop_dist": 0.30, "max_open": 6, "daily_loss": 0.05,
@@ -657,7 +674,7 @@ def manage(s, t):
         if eq < b["day_start_eq"] * (1 - r["daily_loss"]) and not b["halted"]:
             b["halted"] = True
             log("trades", {"ts": t, "type": "HALT", "book": b["name"], "reason": f"daily loss limit {int(r['daily_loss']*100)}%"})
-        if b["name"].endswith("LADDER"):
+        if prof_of(b["name"]) == "LADDER":
             total = eq + b["locked"]
             if total >= b["next_lock"]:
                 amt = min(b["cash"], LADDER["profit_lock"]["lock_frac_of_new_gains"] * (total - b["last_lock_eq"]))
@@ -756,7 +773,7 @@ def evaluate(s, t, rec, p, gt, recheck=False):
     lead["status"] = "killed" if rk["status"] == "dead" else v["action"]
     if v["action"] == "buy":
         for b in s["books"].values():
-            if b["name"].startswith("MOMO"):
+            if strat_of(b["name"]) == "MOMO":
                 b["pending"][rec["token"]] = {"lead": rec["id"], "signal_ts": tv, "buy_p": v["buy_p"]}
             else:
                 b["dipwatch"][rec["token"]] = {"lead": rec["id"], "signal_ts": tv, "signal_price": p["price"], "high": p["price"],

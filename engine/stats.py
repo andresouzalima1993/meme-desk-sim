@@ -27,7 +27,7 @@ def trade_stats(closes):
 
 
 def frac_for_multiple(book, m):
-    if book.endswith("CONS"):
+    if desk.prof_of(book) == "CONS":
         return 0.015 / 0.30
     for r in desk.LADDER["rungs"]:
         if m >= r["from_x"] and (r["to_x"] is None or m < r["to_x"]):
@@ -43,8 +43,8 @@ def ruin_mc(book, closes, n_trades=100, paths=3000):
     rets = [c["ret_pct"] / 100 for c in closes]
     if len(rets) < 5:
         return {"ok": False, "why": "needs at least 5 closed trades"}
-    start = desk.PROFILES[book.split("-")[1]]["start"]
-    ruin_lvl = max(desk.LADDER["ruin_below_usd"], 0.0) if book.endswith("LADDER") else 0.10 * start
+    start = desk.BOOK_META[book]["start"]
+    ruin_lvl = max(desk.LADDER["ruin_below_usd"], 0.0) if desk.prof_of(book) == "LADDER" else 0.10 * start
     lock = desk.LADDER["profit_lock"]
     rnd = random.Random(11)
     finals, ruined, maxm = [], 0, []
@@ -54,7 +54,7 @@ def ruin_mc(book, closes, n_trades=100, paths=3000):
             m = (bank + locked) / start
             f = frac_for_multiple(book, m)
             bank += bank * f * rnd.choice(rets)
-            if book.endswith("LADDER") and bank + locked >= nxt:
+            if desk.prof_of(book) == "LADDER" and bank + locked >= nxt:
                 a = lock["lock_frac_of_new_gains"] * (bank + locked - last)
                 bank -= a; locked += a; last = bank + locked
                 while nxt <= bank + locked: nxt *= lock["every_multiple"]
