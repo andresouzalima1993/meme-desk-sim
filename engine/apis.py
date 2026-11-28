@@ -151,11 +151,71 @@ def rugcheck(token):
     return get(f"https://api.rugcheck.xyz/v1/tokens/{token}/report", timeout=30, tries=2)
 
 
-def goplus(token):
-    d = get(f"https://api.gopluslabs.io/api/v1/solana/token_security?contract_addresses={token}", tries=2)
-    if not d or d.get("code") != 1:
-        return None
-    return (d.get("result") or {}).get(token)
+# HTTP 200 with these business codes is transient (free-tier rate limit / backend blip).
+GOPLUS_RETRY_CODES = {4029, 429, 5000, 500, 502, 503}
+
+
+def _goplus_code(d):
+    c = (d or {}).get("code")
+    try:
+        return int(c)
+    except (TypeError, ValueError):
+        return c
+
+
+def parse_goplus_response(d, token):
+    """Pure parser for GET /api/v1/solana/token_security (no network).
+
+    Returns {status, data, reason, code}. status is ok | missing | error.
+    Solana mint keys are case-sensitive; we still accept a unique case-insensitive
+    or single-key payload so a casing quirk does not look like "no data".
+    """
+    if not d or not isinstance(d, dict):
+        return {"status": "error", "data": None, "reason": "http_or_empty", "code": None}
+    code = _goplus_code(d)
+    msg = str(d.get("message") or "")
+    if code in GOPLUS_RETRY_CODES or "frequency" in msg.lower() or "too many" in msg.lower():
+        return {"status": "error", "data": None, "reason": "rate_limited", "code": code}
+    if code != 1:
+        reason = "bad_address" if code in (2007, 7012, 7013) else f"api_code_{code}"
+        return {"status": "error", "data": None, "reason": reason, "code": code}
+    result = d.get("result")
+    if not isinstance(result, dict) or not result:
+        return {"status": "missing", "data": None, "reason": "empty_result", "code": code}
+
+    def _usable(v):
+        return isinstance(v, dict) and len(v) > 0
+
+    if token in result and _usable(result[token]):
+        return {"status": "ok", "data": result[token], "reason": "exact", "code": code}
+    matches = [k for k in result if isinstance(k, str) and k.lower() == str(token).lower()]
+    if len(matches) == 1 and _usable(result[matches[0]]):
+        return {"status": "ok", "data": result[matches[0]], "reason": "casefold", "code": code}
+    if len(result) == 1:
+        v = next(iter(result.values()))
+        if _usable(v):
+            return {"status": "ok", "data": v, "reason": "single_key", "code": code}
+    return {"status": "missing", "data": None, "reason": "key_not_found", "code": code}
+
+
+def goplus(token, tries=3):
+    """Read-only Solana token_security. Retries rate-limits and empty first hits.
+
+    Returns the parse_goplus_response dict (status/data/reason/code), never raises.
+    """
+    url = f"https://api.gopluslabs.io/api/v1/solana/token_security?contract_addresses={token}"
+    last = {"status": "error", "data": None, "reason": "http_or_empty", "code": None}
+    for i in range(tries):
+        d = get(url, tries=2)
+        last = parse_goplus_response(d, token)
+        if last["status"] == "ok":
+            return last
+        # Retry transients. Retry empty_result once: new tokens are sometimes not indexed yet.
+        if last.get("reason") in ("rate_limited", "http_or_empty") or (last.get("reason") == "empty_result" and i == 0):
+            time.sleep(2 * (i + 1) + 2)
+            continue
+        break
+    return last
 
 
 def gt_ohlcv(pool, timeframe="minute", aggregate=1, limit=10, before=None):

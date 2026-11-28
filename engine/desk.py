@@ -21,6 +21,9 @@ CFG = {
     "min_reserve_usd": 4000, "max_age_h": 72, "max_mcap": 20e6, "max_new_leads": 6,
     # gate (fixed, like the post)
     "gate_buy": 0.70, "gate_organic": 0.65, "gate_exit_risk": 3, "watch_recheck_min": 30,
+    # If GoPlus has no data, do not buy tokens younger than this (hours). Older misses stay fail-open
+    # (blocking every GoPlus miss would have zeroed all v2 buys: 3/3 were "missing").
+    "goplus_new_max_h": 0.5,
     "rug_liq_usd": 1000, "gone_ticks": 2,
     "whale_sell_pct_supply": 8.0, "whale_window_s": 330, "whale_refresh_s": 170,
     "dip_pullback": 0.15, "dip_expire_h": 6, "dip_floor": 0.5,
@@ -160,8 +163,13 @@ SOFT_DANGER = ("low liquidity", "low amount of lp providers")
 
 def risk(token, p):
     rc = apis.rugcheck(token)
-    gp = apis.goplus(token)
-    f = {"rugcheck": "ok" if rc else "missing", "goplus": "ok" if gp else "missing"}
+    gpinfo = apis.goplus(token) or {}
+    gp = gpinfo.get("data") if gpinfo.get("status") == "ok" else None
+    f = {"rugcheck": "ok" if rc else "missing",
+         "goplus": gpinfo.get("status") or "missing",
+         "goplus_reason": gpinfo.get("reason")}
+    if f["goplus"] != "ok":
+        print(f"goplus_missing {p.get('symbol', token[:8])} status={f['goplus']} reason={f.get('goplus_reason')} code={gpinfo.get('code')}", flush=True)
     fails = []
     whale = {"smart_money": "missing", "insiders_detected": "missing", "largest_holder_pct": "missing"}
     if rc:
@@ -335,6 +343,18 @@ def judge(d):
         action, why = "watch", "near gate; re-ask in 30 min"
     else:
         action, why = "pass", "below gate"
+    # Fallback: GoPlus had no usable record. Do not buy very new tokens (honeypot window /
+    # not indexed yet). Re-ask once; after ~30 min the token is no longer "new". Older
+    # tokens stay fail-open because production misses were often transient and not age-tied.
+    age = num(lead.get("age_h"))
+    if (action == "buy" and rk.get("goplus") in ("missing", "error")
+            and age is not None and age < CFG["goplus_new_max_h"]):
+        if not d.get("recheck"):
+            action, why = "watch", "goplus_missing on new token; re-ask in 30 min"
+            notes.append("held buy: GoPlus missing and token younger than 30 min")
+        else:
+            action, why = "pass", "goplus_missing on new token after recheck"
+            notes.append("passed: GoPlus still missing on a new token after recheck")
     ap = pb if action in ("buy", "watch") else round(1 - pb, 2)
     return {"organic": "yes" if organic else "no", "organic_p": round(o, 2), "late": "yes" if late else "no",
             "late_p": round(L, 2), "exit_risk": er, "action": action, "action_p": ap, "buy_p": pb,
