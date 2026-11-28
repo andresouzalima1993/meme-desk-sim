@@ -1,7 +1,7 @@
 """Builds the static dashboard (docs/) from data/. English, navy style, PAPER SIMULATION banner."""
 import json, os, time, html, datetime as dt
 from collections import Counter, defaultdict
-import desk, stats
+import desk, stats, ledger
 
 ROOT, DATA = desk.ROOT, desk.DATA
 OUT = os.path.join(ROOT, "docs")
@@ -416,8 +416,12 @@ def build():
                              "ret_pct": 100 * (p["last_price"] / p["entry_mark"] - 1), "liq_value": desk.liq_value(p, s),
                              "unrealized": desk.liq_value(p, s) - p["cost"] * (p["qty"] / p["qty0"]), "stage": "moonbag" if p["moon_only"] else f'{p["tp_done"]} TP'}
                             for b in s["books"].values() for p in b["positions"].values()],
+         # recent_trades used to be filtered to book == MAIN, which has no closes yet, so it was always []. Now: last 50 closes of ALL books.
          "recent_trades": [{"book": t.get("book"), "symbol": t["symbol"], "exit_brt": t2(t["ts"]), "reason": t["reason"], "cost": t["cost"],
-                            "ret_pct": t["ret_pct"], "pnl": t["pnl"]} for t in reversed([t for t in trades if t["type"] == "CLOSE" and t.get("book") == "MAIN"][-20:])]}
+                            "ret_pct": t["ret_pct"], "pnl": t["pnl"]} for t in reversed([t for t in trades if t["type"] == "CLOSE"][-50:])],
+         "ledger": ledger.build(trades, s, B, {(b["name"], round(p["entry_ts"], 3)): {"liq_value": desk.liq_value(p, s), "last_price": p["last_price"],
+                                "unrealized": desk.liq_value(p, s) - p["cost"] * (p["qty"] / p["qty0"]), "ret_pct": 100 * (p["last_price"] / p["entry_mark"] - 1)}
+                                for b in s["books"].values() for p in b["positions"].values()})}
     json.dump(J, open(os.path.join(OUT, "desk.json"), "w"), default=float)
     open(os.path.join(OUT, ".nojekyll"), "w").close()
     open(os.path.join(OUT, "robots.txt"), "w").write("User-agent: *\nDisallow: /\n")
