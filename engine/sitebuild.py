@@ -164,6 +164,59 @@ def desk_report(day, leads, risks, verds, trades, outs, s):
     return "\n".join(lines)
 
 
+def book_series(cycles, name, start):
+    """[(ts, total)] from cycle snapshots (total = trading bank at liquidation value + locked)."""
+    out = [(c["ts"], c["books"][name]["eq"] + c["books"][name]["locked"]) for c in cycles if c.get("books", {}).get(name)]
+    return out
+
+
+def daily_table(series, closes, start, started_ts, now_total, nowt):
+    days = []
+    cur = desk.brt_day(started_ts)
+    end_day = desk.brt_day(nowt)
+    prev_end = start
+    d = dt.datetime.strptime(cur, "%Y-%m-%d")
+    while True:
+        ds = d.strftime("%Y-%m-%d")
+        pts = [v for t, v in series if desk.brt_day(t) == ds]
+        end = now_total if ds == end_day else (pts[-1] if pts else prev_end)
+        cl = [c for c in closes if desk.brt_day(c["ts"]) == ds]
+        w = sum(1 for c in cl if c["pnl"] > 0)
+        days.append({"date": ds, "start_eq": prev_end, "end_eq": end, "pnl": end - prev_end, "pnl_pct": 100 * (end / prev_end - 1) if prev_end else 0,
+                     "nav": end / start, "trades": len(cl), "win_rate": (w / len(cl)) if cl else None, "open_day": ds == end_day})
+        prev_end = end
+        if ds >= end_day:
+            break
+        d += dt.timedelta(days=1)
+    return days
+
+
+def svg_curve(lines, w=1100, h=220):
+    """lines: [(label, color, [(ts, nav)])] -> inline SVG, NAV axis."""
+    pts = [p for _, _, ps in lines for p in ps]
+    if len(pts) < 2:
+        return '<p class="muted small">The equity curve appears after a few cycles.</p>'
+    t0, t1 = min(p[0] for p in pts), max(p[0] for p in pts)
+    lo, hi = min(min(p[1] for p in pts), 1.0), max(max(p[1] for p in pts), 1.0)
+    pad = (hi - lo) * 0.1 or 0.01; lo -= pad; hi += pad
+    X = lambda t: 50 + (w - 60) * ((t - t0) / ((t1 - t0) or 1))
+    Y = lambda v: 10 + (h - 40) * (1 - (v - lo) / (hi - lo))
+    o = [f'<svg viewBox="0 0 {w} {h}" width="100%" height="{h}" preserveAspectRatio="none" style="display:block">']
+    for v in (lo + pad, 1.0, hi - pad):
+        o.append(f'<line x1="50" x2="{w-10}" y1="{Y(v):.1f}" y2="{Y(v):.1f}" stroke="#e5e8ef"/><text x="44" y="{Y(v)+4:.1f}" text-anchor="end" font-size="11" fill="#6b7289">{v:.3f}</text>')
+    for lab, col, ps in lines:
+        if len(ps) > 1:
+            step = max(1, len(ps) // 400)
+            sel = ps[::step] + [ps[-1]]
+            o.append(f'<polyline fill="none" stroke="{col}" stroke-width="2" points="{" ".join(f"{X(t):.1f},{Y(v):.1f}" for t, v in sel)}"/>')
+    o.append(f'<text x="50" y="{h-8}" font-size="11" fill="#6b7289">{t2(t0)}</text><text x="{w-10}" y="{h-8}" text-anchor="end" font-size="11" fill="#6b7289">{t2(t1)} BRT</text></svg>')
+    leg = "".join(f'<span style="margin-right:14px"><i style="display:inline-block;width:10px;height:10px;border-radius:2px;background:{c};margin-right:5px"></i>{E(l)}</span>' for l, c, _ in lines)
+    return "".join(o) + f'<div class="small muted" style="margin-top:6px">{leg}</div>'
+
+
+COLORS = {"MOMO-CONS": "#0f1f4b", "MOMO-LADDER": "#1b7a78", "DIP-CONS": "#5a4fbf", "DIP-LADDER": "#c27c0e"}
+
+
 def book_summary(s, b, trades, cycles):
     r = desk.rules_for(b, s)
     cl = book_closes(trades, b["name"])
@@ -178,7 +231,17 @@ def book_summary(s, b, trades, cycles):
     if b["name"].endswith("LADDER"):
         nxt = b["next_lock"]
     size_now = (r["eq"] * r["frac"]) if r.get("sizing") == "frac" else r["eq"] * r["risk_pct"] / r["stop_dist"]
-    return {"name": b["name"], "strategy": b["name"].split("-")[0], "profile": b["name"].split("-")[1], "start": b["start"],
+    ser = book_series(cycles, b["name"], b["start"])
+    started = s.get("started", time.time())
+    nowt = time.time()
+    daily = daily_table(ser, cl, b["start"], started, total, nowt)
+    today = daily[-1]
+    tday = desk.brt_day(nowt)
+    trades_today = sum(1 for t in trades if t["type"] == "ENTRY" and t.get("book") == b["name"] and desk.brt_day(t["ts"]) == tday)
+    curve = [(started, 1.0)] + [(t, v / b["start"]) for t, v in ser] + [(nowt, total / b["start"])]
+    return {"daily": daily, "curve": curve[::max(1, len(curve) // 400)] + [curve[-1]], "today_pnl": today["pnl"], "today_pct": today["pnl_pct"],
+            "live_pnl": total - b["start"], "nav": total / b["start"], "trades_today": trades_today, "closes_today": today["trades"],
+            "name": b["name"], "strategy": b["name"].split("-")[0], "profile": b["name"].split("-")[1], "start": b["start"],
             "trading": r["eq"], "cash": b["cash"], "locked": b["locked"], "total": total, "multiple": total / b["start"],
             "max_multiple": max(b.get("max_total", b["start"]), total) / b["start"], "return_pct": 100 * (total / b["start"] - 1),
             "realized": sum(t["pnl"] for t in cl), "unrealized": unreal, "max_dd_pct": 100 * mdd, "open": len(b["positions"]),
@@ -240,7 +303,30 @@ def build():
     api = last.get("api", {})
     apirows = [f'<tr><td class="l">{E(h)}</td><td>{v["ok"]}</td><td>{v["fail"]}</td><td class="l">{E(v.get("last_error") or "")}</td></tr>' for h, v in api.items()]
     g = desk.gas_usd(s)
-    body = f"""
+    def cards(x):
+        k = [("Starting capital", money(x["start"]), ""), ("Current equity", money(x["total"]), cls(x["live_pnl"])),
+             ("Live P&L", f'{money(x["live_pnl"], True)} ({pct(x["return_pct"], 2)})', cls(x["live_pnl"])),
+             ("Today's P&L", f'{money(x["today_pnl"], True)} ({pct(x["today_pct"], 2)})', cls(x["today_pnl"])),
+             ("Realized P&L", money(x["realized"], True), cls(x["realized"])), ("Unrealized P&L", money(x["unrealized"], True), cls(x["unrealized"])),
+             ("NAV per unit", f'{x["nav"]:.4f}', cls(x["nav"] - 1)), ("Locked profits", money(x["locked"]) if x["profile"] == "LADDER" else "n/a", ""),
+             ("Max drawdown", f'{-x["max_dd_pct"]:.1f}%', "neg" if x["max_dd_pct"] else ""), ("Open positions", f'{x["open"]}/{x["max_open"]}', ""),
+             ("Trades today", f'{x["trades_today"]} entries · {x["closes_today"]} closed', "")]
+        lab = "Small bank, aggressive ladder" if x["profile"] == "LADDER" else "Conservative, 1.5% risk per trade"
+        strat = "enter after the verdict" if x["strategy"] == "MOMO" else "enter on a 15% pullback"
+        return (f'<div class="card"><h2>{x["name"]} · {lab} · {strat}</h2><p class="expl">Own paper bank of {money(x["start"])}. NAV per unit started at 1.0000; the BRT day closes at midnight. '
+                + ("Locked profits are part of equity but are never traded. " if x["profile"] == "LADDER" else "") + f'Sizing now: {E(x["rung"])}, {x["size_now_pct"]:.1f}% of the trading bank.</p>'
+                + '<div class="kpis">' + "".join(f'<div class="kpi"><div class="k">{a}</div><div class="v {c}" style="font-size:17px">{v}</div></div>' for a, v, c in k) + '</div></div>')
+    drows = []
+    for x in B:
+        for d_ in reversed(x["daily"]):
+            drows.append(f'<tr><td class="l">{x["name"]}</td><td class="l">{d_["date"]}{" (open)" if d_["open_day"] else ""}</td><td>{money(d_["start_eq"])}</td><td>{money(d_["end_eq"])}</td>'
+                         f'<td class="{cls(d_["pnl"])}">{money(d_["pnl"], True)}</td><td class="{cls(d_["pnl"])}">{pct(d_["pnl_pct"], 2)}</td><td>{d_["nav"]:.4f}</td><td>{d_["trades"]}</td>'
+                         f'<td>{(str(round(100*d_["win_rate"]))+"%") if d_["win_rate"] is not None else "–"}</td></tr>')
+    curve_svg = svg_curve([(x["name"], COLORS.get(x["name"], "#0f1f4b"), x["curve"]) for x in B])
+    body = "".join(cards(x) for x in B) + f"""
+<div class="card"><h2>Equity curve (NAV per unit)</h2><p class="expl">All four books on one scale: NAV = total equity ÷ starting capital, so the US$ 100 and US$ 1,000 banks are comparable. Sampled every 5 minutes.</p>{curve_svg}</div>
+<div class="card"><h2>Daily P&amp;L</h2><p class="expl">One row per book per BRT day (closes at midnight). Start/end equity include open positions at liquidation value and locked profits. Trades and win rate count positions closed that day.</p>
+<div class="scroll" style="max-height:420px">{table(["Book","·Date (BRT)","Start equity","End equity","P&L US$","P&L %","NAV","Trades closed","Win rate"], drows)}</div></div>
 <div class="card"><h2>Books</h2><p class="expl">Four paper books trade the same JUDGE buy signals. MOMO enters at the first fresh price after the verdict; DIP waits up to 6h for a 15% pullback from the post-signal high. CONS starts with US$ 1,000 and risks 1.5% of the bank per trade. LADDER starts with US$ 100, bets 30% of the bank per entry while small, tapers as it grows and locks part of each doubling. Multiple = (trading bank + locked) ÷ start. Unrealized P&amp;L is at liquidation value (after sell impact, fee and network fee).</p>
 {table(["Book","Start","Trading bank","Locked","Multiple","Max multiple","Realized P&L","Unrealized P&L","Max drawdown","Trades","Win rate","Median trade","Open","·Sizing now"], rows)}
 <p class="expl" style="margin-top:8px">Small-bank cost reality: each swap pays ≈ US$ {g:.2f} of network + priority fee + Jito tip (0.002 SOL), i.e. {100*2*g/30:.1f}% round trip on a US$ 30 entry, before DEX fees (pump.fun 1.25%, PumpSwap ~1% for small caps) and 1% latency slippage each way.</p></div>
