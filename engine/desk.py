@@ -317,7 +317,7 @@ def open_pending(s, t, lead, p, verdict):
         return "skipped: max open positions"
     if s["cash"] < CFG["size_usd"] + CFG["gas_usd_per_tx"]:
         return "skipped: no cash"
-    s["pending"][lead["token"]] = {"lead": lead["id"], "symbol": lead["symbol"], "signal_ts": t, "signal_price": p["price"],
+    s["pending"][lead["token"]] = {"lead": lead["id"], "symbol": lead["symbol"], "signal_ts": time.time(), "signal_price": p["price"],
                                    "buy_p": verdict["buy_p"]}
     return "queued: entry at next observed price"
 
