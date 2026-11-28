@@ -5,7 +5,7 @@ import desk
 import sitebuild
 
 def sh(cmd):
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, cwd=desk.ROOT)
     if r.returncode:
         print("cmd failed:", cmd, r.stderr[-400:], flush=True)
     return r.returncode == 0
@@ -16,7 +16,7 @@ def publish():
     except Exception:
         traceback.print_exc()
     sh("git add data docs")
-    if subprocess.run("git diff --cached --quiet", shell=True).returncode == 0:
+    if subprocess.run("git diff --cached --quiet", shell=True, cwd=desk.ROOT).returncode == 0:
         return
     sh(f'git commit -q -m "desk cycle {time.strftime("%Y-%m-%d %H:%M", time.gmtime())} UTC [skip ci]"')
     for i in range(4):
