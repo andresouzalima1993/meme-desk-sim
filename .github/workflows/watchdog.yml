@@ -1,8 +1,11 @@
 name: desk-watchdog
 # Restarts the desk loop if the chain died. Never touches data.
+# Cron is offset from :00/:30 UTC to avoid GitHub Actions high-load delays/drops
+# (docs: start of every hour). Same 30-minute cadence; a cron-line change also
+# re-registers the schedule on the default branch.
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '7,37 * * * *'
   workflow_dispatch:
 permissions:
   contents: read
