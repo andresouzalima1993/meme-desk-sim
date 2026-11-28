@@ -143,14 +143,16 @@ def desk_report(day, leads, risks, verds, trades, outs, s):
         if desk.brt_day(v["ts"]) == day:
             final[v["lead"]] = v
     acts = Counter(v["action"] for v in final.values())
-    kills = [r for r in R if r["status"] == "dead"]
+    kills = [x for x in R if x["status"] == "dead"]
+    n_clean = len([x for x in R if x["status"] == "clean"])
+    n_missing = len([x for x in R if x["status"] == "missing"])
     reasons = Counter((f.split(" (")[0] if f.startswith("LP") else f.split(":")[0] if ":" in f else " ".join(f.split(" ")[:3])) for r in kills for f in r["hard_fails"][:1])
     O = [o for o in outs if desk.brt_day(o["ts"] - 86400) == day]
     pc = [o for o in O if o["status"] in ("pass", "watch") and o.get("risk") == "clean"]
     kd = [o for o in O if o["status"] == "killed"]
     lines = [f"DESK REPORT · {day} (BRT) · PAPER",
              f"SEARCH   leads {len(L)} (each with an on-chain reason)",
-             f"RISK     checked {len(R)} · killed {len(kills)} · clean {sum(1 for r in R if r['status']=='clean')} · data missing {sum(1 for r in R if r['status']=='missing')}",
+             f"RISK     checked {len(R)} · killed {len(kills)} · clean {n_clean} · data missing {n_missing}",
              "         top kill reasons: " + (", ".join(f"{k} ×{n}" for k, n in reasons.most_common(3)) or "none"),
              f"JUDGE    buy {acts.get('buy',0)} · watch {acts.get('watch',0)} · pass {acts.get('pass',0)} (final verdict per lead)"]
     for b in s["books"].values():
