@@ -111,3 +111,4 @@
 {"ts":1795914820.4206324,"type":"HALT","book":"MOMO-CONS","reason":"daily loss limit 5%"}
 {"ts":1795914820.4206324,"type":"ENTRY","book":"MOMO-LADDER","token":"BeE2fepAq5JrovCruxGXQd5aHfbPFtk1JKS4a1M9pump","lead":"L00069","symbol":"XRP1000","how":"after verdict","ref":6.743e-05,"fill":6.822756424488103e-05,"usd":15.9819,"gas_usd":0.1404,"fee_usd":0.1598,"impact_pct":0.183,"delay_s":51,"buy_p":0.72,"rung":"R1 aggressive","pct_of_bank":30.0}
 {"ts":1795914820.4206324,"type":"ENTRY","book":"MAIN","token":"BeE2fepAq5JrovCruxGXQd5aHfbPFtk1JKS4a1M9pump","lead":"L00069","symbol":"XRP1000","how":"after verdict","ref":6.743e-05,"fill":6.951510033638667e-05,"usd":186.486,"gas_usd":0.1404,"fee_usd":1.8649,"impact_pct":2.092,"delay_s":51,"buy_p":0.72,"rung":"R1 aggressive","pct_of_bank":30.0}
+{"ts":1795915180.4211667,"type":"HALT","book":"MAIN","reason":"daily loss limit 40%"}
